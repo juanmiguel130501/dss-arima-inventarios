@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from motor_r1 import forecast as forecast_r1, calibrate as calibrate_r1, periodic_replenishment
 from io import BytesIO
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple, Union
@@ -19,8 +20,8 @@ TARGET_STOCKOUT_REDUCTION = 0.30
 # La meta histórica 98 -> 74 equivale aproximadamente a 24.49 % de reducción.
 TARGET_UNMET_REDUCTION = 1.0 - (74.0 / 98.0)
 Z_SERVICE = 2.46  # cuantil unilateral aproximado para 99.3 %
-DEFAULT_TEST_MONTHS = 3
-MIN_TRAIN_MONTHS = 6
+DEFAULT_TEST_MONTHS = 12
+MIN_TRAIN_MONTHS = 29
 
 # Con solo 12 observaciones por SKU se restringe deliberadamente la complejidad
 # para evitar modelos sobredimensionados. Se mantiene ARIMA como núcleo.
@@ -42,6 +43,7 @@ class WorkbookData:
     inventory: pd.DataFrame
     abcxyz: pd.DataFrame
     sheets: List[str]
+    purchases: pd.DataFrame
 
 
 def _excel_date(series: pd.Series) -> pd.Series:
@@ -77,6 +79,7 @@ def load_workbook_data(source: Union[str, Path, bytes, bytearray, BytesIO]) -> W
     products = read("Productos")
     inventory = read("Inventario")
     abcxyz = read("ABC-XYZ")
+    purchases = read("Compras")
 
     required = {"Periodo", "SKU", "Demanda (Und)"}
     missing = required - set(data.columns)
@@ -110,8 +113,32 @@ def load_workbook_data(source: Union[str, Path, bytes, bytearray, BytesIO]) -> W
             if c in abcxyz.columns:
                 abcxyz[c] = pd.to_numeric(abcxyz[c], errors="coerce")
 
+    # R1 exige una base mensual completa; no imputar faltantes ni sumar duplicados.
+    for frame, col in [(data,"Demanda (Und)"),(inventory,"Demanda Unidades")]:
+        if not {"SKU","Periodo",col}.issubset(frame.columns):
+            raise ValueError("Faltan columnas críticas en Data o Inventario")
+        frame["Periodo"] = frame["Periodo"].dt.to_period("M").dt.to_timestamp()
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        if frame[["SKU","Periodo",col]].isna().any().any() or frame["SKU"].isin(["","nan","None"]).any() or not np.isfinite(frame[col]).all() or (frame[col]<0).any() or (frame[col]%1!=0).any() or frame.duplicated(["SKU","Periodo"]).any():
+            raise ValueError("Dato crítico faltante, negativo, duplicado o inválido; no se emite recomendación")
+        expected = pd.date_range("2023-01-01", periods=41, freq="MS")
+        if frame.SKU.nunique()!=30 or len(frame)!=1230 or any(not pd.DatetimeIndex(g.Periodo.sort_values()).equals(expected) for _,g in frame.groupby("SKU")):
+            raise ValueError("R1 requiere 30 SKU y 41 meses completos (enero 2023–mayo 2026)")
+    pairs=data.merge(inventory,on=["SKU","Periodo"],validate="one_to_one")
+    if len(pairs)!=1230 or not np.array_equal(pairs["Demanda (Und)"],pairs["Demanda Unidades"]):
+        raise ValueError("Demanda de Data e Inventario no conciliada")
+    for col in ["Stock Inicial","Stock Final"]:
+        if col not in inventory or not np.isfinite(inventory[col]).all() or (inventory[col]<0).any():
+            raise ValueError("Existencias inválidas; no se emite recomendación")
+    if not {"SKU","Lote Minimo Compra"}.issubset(products.columns) or products.SKU.duplicated().any() or not set(data.SKU).issubset(set(products.SKU)):
+        raise ValueError("Catálogo de productos inválido")
+    lots=products.set_index("SKU").loc[sorted(data.SKU.unique()),"Lote Minimo Compra"]
+    if not np.isfinite(lots).all() or (lots<=0).any() or (lots%1!=0).any():
+        raise ValueError("Lotes de compra inválidos")
+    if not {"SKU","Fecha Orden","Fecha Real Recep.","Lead Time"}.issubset(purchases.columns):
+        raise ValueError("Faltan registros críticos de compras")
     data = data.sort_values(["SKU", "Periodo"]).reset_index(drop=True)
-    return WorkbookData(data=data, products=products, inventory=inventory, abcxyz=abcxyz, sheets=sheets)
+    return WorkbookData(data=data, products=products, inventory=inventory, abcxyz=abcxyz, sheets=sheets, purchases=purchases)
 
 
 def data_quality_summary(wb: WorkbookData) -> Dict[str, object]:
@@ -348,44 +375,28 @@ def rolling_validate_order(
     }
 
 
-def optimize_arima_cp4(series: pd.Series, test_months: int = DEFAULT_TEST_MONTHS) -> Tuple[Dict[str, object], pd.DataFrame]:
-    """Selecciona el ARIMA por MAPE rolling-origin, con WMAPE y RMSE como desempate."""
-    results = []
-    for mode in CANDIDATE_MODES:
-        for order in CANDIDATE_ORDERS:
-            try:
-                r = rolling_validate_order(series, order, mode, test_months=test_months)
-                if np.isfinite(r["mape"]):
-                    results.append(r)
-            except Exception:
-                continue
-    if not results:
-        raise RuntimeError("No fue posible ajustar candidatos ARIMA válidos para la serie de 12 meses.")
-    results.sort(key=lambda r: (
-        np.nan_to_num(r["mape"], nan=np.inf),
-        np.nan_to_num(r["wmape"], nan=np.inf),
-        np.nan_to_num(r["rmse"], nan=np.inf),
-    ))
-    best = results[0]
-    top = pd.DataFrame([
-        {
-            "Orden": str(r["order"]),
-            "Tratamiento": r["mode"],
-            "MAPE_%": r["mape"],
-            "WMAPE_%": r["wmape"],
-            "MAE": r["mae"],
-            "RMSE": r["rmse"],
-        }
-        for r in results[:10]
-    ])
-    return best, top
+def optimize_arima_cp4(series: pd.Series, test_months: int = DEFAULT_TEST_MONTHS, seed: int = 10005):
+    y=np.asarray(series.values,float)
+    if len(y)!=41 or test_months!=12:
+        raise ValueError("R1 requiere 29 meses de entrenamiento y 12 de evaluación")
+    param, records, edge=calibrate_r1("ARIMA_DSS",y[:29],seed)
+    hist=list(y[:29]); pred=[]; reasons=[]
+    for k,actual in enumerate(y[29:]):
+        value,fb=forecast_r1("ARIMA_DSS",hist,param)
+        if fb: reasons.append(f"{series.index[29+k]:%Y-%m}: {forecast_r1.last_reason}")
+        pred.append(value);hist.append(actual)
+    p=np.asarray(pred); actual=y[29:]
+    best=dict(order=param[0],mode=param[1],actual=actual,pred=p,mape=metric_mape(actual,p),wmape=metric_wmape(actual,p),mae=metric_mae(actual,p),rmse=metric_rmse(actual,p),fallbacks=len(reasons),fallback_reasons=reasons,borde_final=edge,semilla_calibracion=seed)
+    top=pd.DataFrame(records).rename(columns={"Parametro":"Orden / tratamiento","MAPE":"MAPE_%","WMAPE":"WMAPE_%"})
+    top=top.sort_values(["Fallbacks","MAPE_%","WMAPE_%","RMSE"]).head(10)
+    return best,top
 
 
 def _forecast_future_iterative(series: pd.Series, order: Tuple[int, int, int], mode: str, steps: int) -> np.ndarray:
     hist = list(np.asarray(series.values, dtype=float))
     out = []
     for _ in range(steps):
-        p = _forecast_one(hist, order, mode)
+        p, _ = forecast_r1("ARIMA_DSS",hist,(order,mode))
         out.append(float(p))
         hist.append(float(p))
     return np.asarray(out)
@@ -398,8 +409,12 @@ def analyze_sku(
     forecast_months: int = 3,
 ) -> Dict[str, object]:
     series = get_series(wb, sku)
-    best, top_candidates = optimize_arima_cp4(series, test_months=test_months)
-    future = _forecast_future_iterative(series, best["order"], best["mode"], forecast_months)
+    best, top_candidates = optimize_arima_cp4(series, test_months=test_months, seed=10005+sorted(wb.data.SKU.unique()).index(sku))
+    hist=list(series.to_numpy(float)); future=[]; future_fallbacks=[]
+    for step in range(forecast_months):
+        value, fb=forecast_r1("ARIMA_DSS",hist,(best["order"],best["mode"]))
+        future.append(value); hist.append(value)
+        if fb: future_fallbacks.append(dict(paso=step+1,motivo=forecast_r1.last_reason))
     future_idx = pd.date_range(series.index.max() + pd.offsets.MonthBegin(1), periods=forecast_months, freq="MS")
     return {
         "sku": sku,
@@ -410,6 +425,7 @@ def analyze_sku(
         "order_full": best["order"],
         "mode_full": best["mode"],
         "forecast": pd.Series(future, index=future_idx),
+        "future_fallbacks": future_fallbacks,
         "validation_index": series.index[-test_months:],
     }
 
@@ -421,45 +437,27 @@ def _round_to_lot(qty: float, lot: float) -> int:
     return int(math.ceil(qty / lot) * lot)
 
 
-def replenishment_for_sku(
-    wb: WorkbookData,
-    sku: str,
-    forecast_m1: float,
-    service_level: float = TARGET_SERVICE,
-) -> Dict[str, object]:
-    cat = sku_catalog(wb)
-    row = cat.loc[cat["SKU"].eq(str(sku))]
-    if row.empty:
-        raise ValueError(f"SKU {sku} no encontrado.")
-    r = row.iloc[0]
-    series = get_series(wb, sku)
-    lead = float(r.get("Lead Time Dias", 30) or 30)
-    lot = float(r.get("Lote Minimo Compra", 1) or 1)
-    stock = float(r.get("Stock_Actual", np.nan))
-    sigma = float(series.std(ddof=1)) if len(series) > 1 else 0.0
-    dlt = max(0.0, float(forecast_m1)) / 30.0 * lead
-    ss = Z_SERVICE * sigma * math.sqrt(max(lead, 1.0) / 30.0)
-    ro = dlt + ss
-    if not np.isfinite(stock):
-        status, suggested = "SIN STOCK ACTUAL", np.nan
-    elif stock <= ro:
-        status, suggested = "REPOSICIÓN INMEDIATA", _round_to_lot(ro - stock, lot)
-    elif stock <= 1.2 * ro:
-        status, suggested = "VIGILAR", 0
-    else:
-        status, suggested = "OK", 0
-    return {
-        "sku": sku,
-        "lead_time": lead,
-        "stock_actual": stock,
-        "sigma_12m": sigma,
-        "demanda_lead_time": dlt,
-        "stock_seguridad": ss,
-        "punto_reorden": ro,
-        "lote_minimo": lot,
-        "estado": status,
-        "compra_sugerida": suggested,
-    }
+def replenishment_for_sku(wb: WorkbookData, sku: str, forecast_m1: float, pending: float = 0.0):
+    series=get_series(wb,sku)
+    if len(series)!=41 or not np.isfinite(series).all() or (series<0).any():
+        raise ValueError("Serie inválida; no se emite recomendación")
+    p=wb.purchases.copy()
+    p["Fecha Orden"]=pd.to_datetime(p["Fecha Orden"],errors="coerce")
+    p["Fecha Real Recep."]=pd.to_datetime(p["Fecha Real Recep."],errors="coerce")
+    p["Lead Time"]=pd.to_numeric(p["Lead Time"],errors="coerce")
+    cut=pd.Timestamp("2025-06-01")
+    mask=(p.SKU.astype(str).str.strip()==sku)&(p["Fecha Orden"]>=pd.Timestamp("2023-01-01"))&(p["Fecha Orden"]<cut)&(p["Fecha Real Recep."]<cut)&(p["Fecha Real Recep."]>=p["Fecha Orden"])
+    lead_values=p.loc[mask,"Lead Time"]
+    if lead_values.empty or not np.isfinite(lead_values).all() or (lead_values<=0).any():
+        raise ValueError("Lead time de entrenamiento no disponible o inválido")
+    lead=float(lead_values.median())
+    lot=float(wb.products.set_index("SKU").loc[sku,"Lote Minimo Compra"])
+    stock=float(wb.inventory.loc[wb.inventory.SKU.eq(sku)].sort_values("Periodo")["Stock Final"].iloc[-1])
+    review_days=int((series.index.max()+pd.offsets.MonthBegin(1)).days_in_month)
+    sigma=float(series.std(ddof=1))
+    out=periodic_replenishment(float(forecast_m1),lead,review_days,sigma,stock,lot,float(pending))
+    status="REPOSICIÓN INMEDIATA" if out["compra_sugerida"]>0 else ("VIGILAR" if out["posicion_inventario"]<=1.2*out["nivel_objetivo"] else "OK")
+    return dict(sku=sku,lead_time=lead,stock_actual=stock,sigma_12m=sigma,sigma_historial=sigma,lote_minimo=lot,estado=status,revision_dias=review_days,transito_confirmado=pending,**out)
 
 
 def batch_analyze(wb: WorkbookData, only_critical: bool = False, test_months: int = DEFAULT_TEST_MONTHS) -> pd.DataFrame:
@@ -495,6 +493,7 @@ def batch_analyze(wb: WorkbookData, only_critical: bool = False, test_months: in
                 "Lead_Time_Dias": rep["lead_time"],
                 "Stock_Seguridad": rep["stock_seguridad"],
                 "Punto_Reorden": rep["punto_reorden"],
+                "Nivel_Objetivo": rep["nivel_objetivo"], "Posicion_Inventario":rep["posicion_inventario"], "Revision_Dias":rep["revision_dias"], "Periodo_Proteccion":rep["periodo_proteccion"], "Fallbacks_Test":b["fallbacks"], "Fallbacks_Futuro":len(a["future_fallbacks"]), "Borde_Final":b["borde_final"],
                 "Estado": rep["estado"],
                 "Compra_Sugerida": rep["compra_sugerida"],
                 "Actual_Test": list(map(float, b["actual"])),
@@ -557,7 +556,7 @@ def report_excel_bytes(wb: WorkbookData, batch_df: pd.DataFrame) -> bytes:
     out = BytesIO()
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         pd.DataFrame([kpi]).to_excel(writer, sheet_name="KPIs_Base", index=False)
-        pd.DataFrame([dynamic_targets(wb)]).to_excel(writer, sheet_name="Metas_12M", index=False)
+        pd.DataFrame([dynamic_targets(wb)]).to_excel(writer, sheet_name="Metas_Ventana", index=False)
         pd.DataFrame([quality]).to_excel(writer, sheet_name="Calidad_Datos", index=False)
         pd.DataFrame([summary]).to_excel(writer, sheet_name="Resumen_CP4", index=False)
         sku_catalog(wb).to_excel(writer, sheet_name="SKU_Catalogo", index=False)

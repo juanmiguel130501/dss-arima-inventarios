@@ -4,3 +4,8 @@ __pycache__/
 venv/
 .env
 .DS_Store
+
+# Datos empresariales y resultados locales: no publicar
+*.xlsx
+*.csv
+data/
